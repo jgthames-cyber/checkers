@@ -1,0 +1,114 @@
+name: Sales Watch
+
+# Started by an outside scheduler (workflow_dispatch, source=scheduler) every 30 min,
+# 5 AM to midnight Central. No GitHub cron: it was unreliable and duplicated runs.
+# Public repo: feed names live in secrets, and the log shows only "ok" or an error.
+on:
+  workflow_dispatch:
+    inputs:
+      test_phone:
+        description: 'Send a test alert to the phone instead of checking stores'
+        type: boolean
+        default: false
+      source:
+        description: 'manual = test run (tagged, no phone pages). scheduler = the outside scheduler; a normal run.'
+        type: choice
+        options: [manual, scheduler]
+        default: manual
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sales-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: sales
+    env:
+      NTFY_TOPIC: ${{ secrets.SALES_FEED_TOPIC }}
+      PHONE_TOPIC: ${{ secrets.SALES_PHONE_TOPIC }}
+      LAPTOP_TOPIC: ${{ secrets.LAPTOP_TOPIC }}
+      IS_MANUAL: ${{ inputs.source != 'scheduler' }}
+      TEST_PHONE: ${{ inputs.test_phone }}
+      STATE_DIR: state
+    steps:
+      - name: Active-hours gate
+        id: gate
+        working-directory: .
+        env:
+          SOURCE: ${{ inputs.source }}
+        run: |
+          h=$(TZ=America/Chicago date +%-H)
+          if [ "$SOURCE" = "scheduler" ] && [ "$h" -lt 5 ]; then
+            echo "Outside 5 AM - midnight Central; skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check settings
+        if: steps.gate.outputs.skip != 'true'
+        working-directory: .
+        run: |
+          for v in NTFY_TOPIC PHONE_TOPIC LAPTOP_TOPIC; do
+            [ -n "${!v}" ] || { echo "missing secret for $v"; exit 1; }
+          done
+          echo ok
+
+      - name: Checkout
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/checkout@v7
+
+      - name: Phone test
+        if: steps.gate.outputs.skip != 'true' && env.TEST_PHONE == 'true'
+        run: ../.github/scripts/quiet.sh python3 watch.py --test-phone
+
+      # State (price history, sent alerts) lives in the Actions cache, not in the repo,
+      # so it never becomes public. Each run saves a new entry; the newest is restored.
+      - name: Restore state
+        if: steps.gate.outputs.skip != 'true' && env.TEST_PHONE != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: sales/state
+          key: sales-state-${{ github.run_id }}
+          restore-keys: sales-state-
+
+      - name: Self-test
+        if: steps.gate.outputs.skip != 'true' && env.TEST_PHONE != 'true'
+        run: |
+          mkdir -p state
+          (cd state && find . -type f -name '*.json' | sort | xargs -r sha256sum) > "$RUNNER_TEMP/state-before.txt"
+          ../.github/scripts/quiet.sh python3 watch.py --self-test
+
+      - name: Check stores
+        id: check
+        if: steps.gate.outputs.skip != 'true' && env.TEST_PHONE != 'true'
+        run: ../.github/scripts/quiet.sh python3 watch.py
+
+      # Runs after success AND after a failed check (so meta.json persists), but never
+      # saves state that fails validation.
+      - name: Validate state
+        id: validate
+        if: >-
+          !cancelled() && steps.gate.outputs.skip != 'true' && env.TEST_PHONE != 'true'
+          && (steps.check.outcome == 'success' || steps.check.outcome == 'failure')
+          && hashFiles('sales/state/history.json') != ''
+        run: |
+          ../.github/scripts/quiet.sh python3 watch.py --validate-state
+          (cd state && find . -type f -name '*.json' | sort | xargs -r sha256sum) > "$RUNNER_TEMP/state-after.txt"
+          if cmp -s "$RUNNER_TEMP/state-before.txt" "$RUNNER_TEMP/state-after.txt"; then
+            echo "state unchanged"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save state
+        if: "!cancelled() && steps.validate.outcome == 'success' && steps.validate.outputs.changed == 'true'"
+        uses: actions/cache/save@v5
+        with:
+          path: sales/state
+          key: sales-state-${{ github.run_id }}

@@ -1,0 +1,72 @@
+name: Morning Sports Data
+
+# Started by an outside scheduler (workflow_dispatch, source=scheduler) at 3:40 and
+# 4:40 AM Central; the first run that lands at or after 3 AM posts, later runs skip.
+# Claude writes the morning report from the feed at 5:45 AM. No GitHub cron.
+# Public repo: the feed name and Sleeper username live in secrets; the log shows only
+# "ok" or an error.
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: 'manual = post now, always. scheduler = the outside scheduler (skips before 3 AM CT or once today is posted).'
+        type: choice
+        options: [manual, scheduler]
+        default: manual
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: sports-data
+  cancel-in-progress: false
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: sports
+    env:
+      FEED_TOPIC: ${{ secrets.SPORTS_FEED_TOPIC }}
+      SLEEPER_USERNAME: ${{ secrets.SLEEPER_USERNAME }}
+      IS_MANUAL: ${{ inputs.source != 'scheduler' }}
+    steps:
+      - name: Skip if too early or today's digest already posted
+        id: gate
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ inputs.source }}
+          TZ: America/Chicago
+        run: |
+          [ -n "$FEED_TOPIC" ] || { echo "missing secret for FEED_TOPIC"; exit 1; }
+          if [ "$SOURCE" != "scheduler" ]; then exit 0; fi
+          hour=$(TZ=America/Chicago date +%-H)
+          if [ "$hour" -lt 3 ]; then
+            echo "Before 3 AM Central; skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          today=$(TZ=America/Chicago date +%Y-%m-%d)
+          done_today=$(gh run list -R "${{ github.repository }}" --workflow sports.yml --status success --limit 20 --json createdAt,databaseId \
+            --jq "[.[] | select(.databaseId != ${{ github.run_id }}) | select((.createdAt | fromdateiso8601 | strflocaltime(\"%Y-%m-%d\")) == \"$today\" and (.createdAt | fromdateiso8601 | strflocaltime(\"%H\") | tonumber) >= 3)] | length" || echo 0)
+          if [ "${done_today:-0}" -gt 0 ]; then
+            echo "Digest already posted today; skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v7
+        if: steps.gate.outputs.skip != 'true'
+      - uses: actions/setup-python@v7
+        if: steps.gate.outputs.skip != 'true'
+        with:
+          python-version: '3.12'
+      - name: Self-test
+        if: steps.gate.outputs.skip != 'true'
+        continue-on-error: true
+        run: ../.github/scripts/quiet.sh python sports.py --self-test
+      - name: Collect and post digest
+        if: steps.gate.outputs.skip != 'true'
+        run: ../.github/scripts/quiet.sh python sports.py

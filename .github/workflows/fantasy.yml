@@ -1,0 +1,169 @@
+name: Fantasy Watchdog
+
+# Started by an outside scheduler (workflow_dispatch, mode=auto) at :10 each hour,
+# 6 AM - 8 PM Central. An auto run loops every 15 min inside a pre-kickoff window
+# (the 100 min before each NFL kickoff, from ESPN), waits up to 60 min for a window
+# about to open, runs once in the daily 6:10 AM / Tue 6:10 PM / Fri 4:10 PM slots,
+# and otherwise exits in seconds. No GitHub cron (unreliable).
+# Public repo: feed names, logins and the Sleeper username live in secrets, and the
+# log shows only "ok" or an error. Reports go to the private feed only.
+on:
+  workflow_dispatch:
+    inputs:
+      always_notify:
+        description: 'Send notification even if all lineups are clean (for testing)'
+        required: false
+        default: true
+        type: boolean
+      mode:
+        description: 'once = one check now (manual test). auto = the outside scheduler.'
+        required: false
+        default: once
+        type: choice
+        options: [once, auto]
+
+permissions:
+  contents: read
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    concurrency:
+      group: fantasy-watchdog
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: fantasy
+
+    steps:
+      - name: Check settings
+        working-directory: .
+        env:
+          FEED_TOPIC: ${{ secrets.FANTASY_FEED_TOPIC }}
+          PHONE_TOPIC: ${{ secrets.FANTASY_PHONE_TOPIC }}
+          SLEEPER_USERNAME: ${{ secrets.SLEEPER_USERNAME }}
+        run: |
+          for v in FEED_TOPIC PHONE_TOPIC SLEEPER_USERNAME; do
+            [ -n "${!v}" ] || { echo "missing secret for $v"; exit 1; }
+          done
+          echo ok
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Decide whether to run
+        id: gate
+        env:
+          DISPATCH_MODE: ${{ inputs.mode }}
+        run: |
+          now=$(date +%s)
+          mode=window
+          if [ "$DISPATCH_MODE" != "auto" ]; then mode=once; fi
+          # Single-check slots run once, unless already inside a pre-kickoff window.
+          if [ "$DISPATCH_MODE" = "auto" ] && python3 window.py once "$now" && ! python3 window.py next "$now"; then mode=once; fi
+          run=true
+          wait=0
+          if [ "$mode" = window ] && ! python3 window.py next "$now"; then
+            # The :10 dispatch can land up to an hour before a window opens; wait for it.
+            if [ "$DISPATCH_MODE" = "auto" ] && w=$(python3 window.py wait "$now" 3600); then
+              echo "A window opens in ${w}s; waiting for it."
+              wait=$w
+            else
+              echo "Outside an inactive window; nothing to do."
+              run=false
+            fi
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "wait=$wait" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the pre-kickoff window to open
+        if: steps.gate.outputs.run == 'true' && steps.gate.outputs.wait != '0'
+        run: sleep ${{ steps.gate.outputs.wait }}
+
+      - name: Set up Python
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: fantasy/requirements.txt
+
+      - name: Install dependencies
+        if: steps.gate.outputs.run == 'true'
+        run: ../.github/scripts/quiet.sh pip install -r requirements.txt
+
+      - name: Get Central Time date for daily caches
+        if: steps.gate.outputs.run == 'true'
+        id: date
+        run: echo "ct_date=$(TZ=America/Chicago date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      # No cache for the Sleeper players list: statuses must be fresh on every run.
+      - name: Restore daily alert dedup + phone page state
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/cache@v5
+        with:
+          path: |
+            fantasy/.alert_state.json
+            fantasy/.phone_state.json
+          key: alert-state-${{ steps.date.outputs.ct_date }}-${{ github.run_id }}
+          restore-keys: |
+            alert-state-${{ steps.date.outputs.ct_date }}-
+
+      - name: Verify syntax
+        if: steps.gate.outputs.run == 'true'
+        run: python -m py_compile monitor.py relay.py window.py
+
+      - name: Run self-tests
+        if: steps.gate.outputs.run == 'true'
+        id: selftest
+        continue-on-error: true
+        run: |
+          ../.github/scripts/quiet.sh python monitor.py --self-test
+          ../.github/scripts/quiet.sh python relay.py --self-test
+          ../.github/scripts/quiet.sh python window.py --self-test
+
+      - name: Install Playwright Chromium (if FootClan secrets are set)
+        if: steps.gate.outputs.run == 'true'
+        continue-on-error: true
+        env:
+          FF_STORAGE_STATE_B64: ${{ secrets.FF_STORAGE_STATE_B64 }}
+          FF_USERNAME: ${{ secrets.FF_USERNAME }}
+          FF_PASSWORD: ${{ secrets.FF_PASSWORD }}
+        run: |
+          if [ -n "$FF_STORAGE_STATE_B64" ] || { [ -n "$FF_USERNAME" ] && [ -n "$FF_PASSWORD" ]; }; then
+            ../.github/scripts/quiet.sh playwright install chromium --with-deps
+          else
+            echo "Skipping Playwright Chromium install (no FootClan secrets set)."
+          fi
+
+      # Each check: fast Sleeper pass (urgent problems page the phone), then the full
+      # pass with the Fantasy Footballers optimizer, whose report goes to the feed.
+      - name: Run watchdog checks (every 15 min until kickoff in a window)
+        if: steps.gate.outputs.run == 'true'
+        env:
+          MODE: ${{ steps.gate.outputs.mode }}
+          SLEEPER_USERNAME: ${{ secrets.SLEEPER_USERNAME }}
+          IS_MANUAL: ${{ inputs.mode != 'auto' }}
+          PASS2_ALWAYS_NOTIFY: ${{ inputs.mode != 'auto' && inputs.always_notify || 'false' }}
+          SELF_TEST_FAILED: ${{ steps.selftest.outcome == 'failure' }}
+          FF_USERNAME: ${{ secrets.FF_USERNAME }}
+          FF_PASSWORD: ${{ secrets.FF_PASSWORD }}
+          FF_STORAGE_STATE_B64: ${{ secrets.FF_STORAGE_STATE_B64 }}
+          FEED_TOPIC: ${{ secrets.FANTASY_FEED_TOPIC }}
+          PHONE_TOPIC: ${{ secrets.FANTASY_PHONE_TOPIC }}
+        run: |
+          n=0
+          while :; do
+            start=$(date +%s)
+            n=$((n + 1))
+            echo "Check $n at $(TZ=America/Chicago date '+%a %I:%M %p CT')"
+            ../.github/scripts/quiet.sh bash cycle.sh || true
+            [ "$MODE" = window ] || break
+            next=$((start + 900))
+            python window.py next "$next" || break
+            now=$(date +%s)
+            [ "$next" -gt "$now" ] && sleep $((next - now))
+          done
+          echo "Ran $n check(s)."
